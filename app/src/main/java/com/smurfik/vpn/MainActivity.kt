@@ -107,7 +107,12 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun SmurfikApp() {
+private fun SmurfikApp(
+    connected: Boolean,
+    configLoaded: Boolean,
+    onToggleConnection: () -> Unit,
+    onImportConfig: () -> Unit
+) {
     var connected by remember { mutableStateOf(false) }
     var country by remember { mutableStateOf("Германия") }
     var tab by remember { mutableStateOf(0) }
