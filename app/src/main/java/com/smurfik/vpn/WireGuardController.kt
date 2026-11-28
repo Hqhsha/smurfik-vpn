@@ -15,7 +15,7 @@ class WireGuardController(context: Context) {
     }
 
     fun connect(configText: String) {
-        val config = Config.parse(StringReader(configText).buffered()
+        val config = Config.parse(StringReader(configText).buffered())
         backend.setState(tunnel, Tunnel.State.UP, config)
     }
 
