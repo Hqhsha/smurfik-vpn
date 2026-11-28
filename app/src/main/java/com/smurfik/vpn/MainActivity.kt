@@ -7,6 +7,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import java.util.Locale
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -39,7 +41,12 @@ private val Muted = Color(0xFFB8A9D0)
 
 class MainActivity : ComponentActivity() {
     private var configText: String? = null
-    private var tunnelConnected by mutableStateOf(false)
+    private var tunnelStarted by mutableStateOf(false)
+    private var handshakeActive by mutableStateOf(false)
+    private var connectionMessage by mutableStateOf("")
+    private var downloadRate by mutableStateOf(0.0)
+    private var uploadRate by mutableStateOf(0.0)
+    private var serverLabel by mutableStateOf("Сервер из конфигурации")
     private val tunnelController by lazy { WireGuardController(applicationContext) }
 
     private val configPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -49,6 +56,8 @@ class MainActivity : ComponentActivity() {
                     ?: throw IllegalStateException("Не удалось прочитать файл")
                 openFileOutput("wireguard.conf", MODE_PRIVATE).use { it.write(text.toByteArray(Charsets.UTF_8)) }
                 configText = text
+                serverLabel = text.lineSequence().firstOrNull { it.trim().startsWith("#") && it.contains("FREE") }
+                    ?.trim()?.removePrefix("#")?.trim() ?: "Сервер из конфигурации"
                 Toast.makeText(this, "Конфигурация импортирована", Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
                 Toast.makeText(this, "Ошибка импорта: ${e.message}", Toast.LENGTH_LONG).show()
@@ -63,9 +72,16 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configText = try { openFileInput("wireguard.conf").bufferedReader().use { it.readText() } } catch (_: Exception) { null }
+        serverLabel = configText?.lineSequence()?.firstOrNull { it.trim().startsWith("#") && it.contains("FREE") }
+            ?.trim()?.removePrefix("#")?.trim() ?: "Сервер из конфигурации"
         setContent {
             SmurfikApp(
-                connected = tunnelConnected,
+                connected = handshakeActive,
+                connecting = tunnelStarted,
+                connectionMessage = connectionMessage,
+                downloadRate = downloadRate,
+                uploadRate = uploadRate,
+                serverLabel = serverLabel,
                 configLoaded = configText != null,
                 onToggleConnection = ::toggleConnection,
                 onImportConfig = { configPicker.launch(arrayOf("application/octet-stream", "text/plain", "application/x-wireguard")) }
@@ -74,11 +90,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun toggleConnection() {
-        if (tunnelConnected) {
+        if (tunnelStarted) {
             lifecycleScope.launch(Dispatchers.IO) {
                 try {
                     tunnelController.disconnect()
-                    runOnUiThread { tunnelConnected = false }
+                    runOnUiThread {
+                        tunnelStarted = false
+                        handshakeActive = false
+                        connectionMessage = ""
+                        downloadRate = 0.0
+                        uploadRate = 0.0
+                    }
                 } catch (e: Exception) {
                     runOnUiThread { Toast.makeText(this@MainActivity, "Не удалось отключить: ${e.message}", Toast.LENGTH_LONG).show() }
                 }
@@ -98,7 +120,40 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 tunnelController.connect(text)
-                runOnUiThread { tunnelConnected = true }
+                runOnUiThread {
+                    tunnelStarted = true
+                    handshakeActive = false
+                    connectionMessage = "Проверяем ответ сервера…"
+                    downloadRate = 0.0
+                    uploadRate = 0.0
+                }
+                var previousRx = 0L
+                var previousTx = 0L
+                var handshakeFound = false
+                repeat(30) {
+                    delay(1000)
+                    val stats = tunnelController.getStats()
+                    val now = System.currentTimeMillis()
+                    val hasRecentHandshake = stats.latestHandshakeEpochMillis > 0L &&
+                        now - stats.latestHandshakeEpochMillis < 180_000L
+                    val rxDelta = (stats.rxBytes - previousRx).coerceAtLeast(0L)
+                    val txDelta = (stats.txBytes - previousTx).coerceAtLeast(0L)
+                    previousRx = stats.rxBytes
+                    previousTx = stats.txBytes
+                    runOnUiThread {
+                        handshakeActive = hasRecentHandshake
+                        downloadRate = rxDelta * 8.0 / 1_000_000.0
+                        uploadRate = txDelta * 8.0 / 1_000_000.0
+                        connectionMessage = if (hasRecentHandshake) "" else "Туннель запущен, но сервер пока не ответил"
+                    }
+                    if (hasRecentHandshake) {
+                        handshakeFound = true
+                        break
+                    }
+                }
+                if (!handshakeFound) {
+                    runOnUiThread { connectionMessage = "Нет подтверждения от VPN-сервера" }
+                }
             } catch (e: Exception) {
                 runOnUiThread { Toast.makeText(this@MainActivity, "Ошибка WireGuard: ${e.message}", Toast.LENGTH_LONG).show() }
             }
@@ -109,13 +164,16 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun SmurfikApp(
     connected: Boolean,
+    connecting: Boolean,
+    connectionMessage: String,
+    downloadRate: Double,
+    uploadRate: Double,
+    serverLabel: String,
     configLoaded: Boolean,
     onToggleConnection: () -> Unit,
     onImportConfig: () -> Unit
 ) {
-    var country by remember { mutableStateOf("Германия") }
     var tab by remember { mutableStateOf(0) }
-    val countries = listOf("Германия", "Нидерланды", "Франция", "Польша")
 
     MaterialTheme(colorScheme = darkColorScheme(primary = Purple, background = Bg, surface = Panel)) {
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF120823), Bg, Color(0xFF0D0618))))) {
@@ -141,25 +199,39 @@ private fun SmurfikApp(
                                 Icon(Icons.Default.PowerSettingsNew, null, tint = Color.White, modifier = Modifier.size(76.dp))
                             }
                             Spacer(Modifier.height(22.dp))
-                            Text(if (connected) "Подключено" else "Не подключен", fontSize = 26.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
-                            Text(if (connected) "Защищённое соединение активно" else "Нажмите для подключения", color = Muted, fontSize = 15.sp)
+                            Text(
+                                when {
+                                    connected -> "Подключено"
+                                    connecting && connectionMessage.isNotBlank() -> "Нет связи с сервером"
+                                    connecting -> "Проверка соединения…"
+                                    else -> "Не подключен"
+                                },
+                                fontSize = 26.sp, color = Color.White, fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                when {
+                                    connected -> "WireGuard подтвердил рукопожатие"
+                                    connecting -> connectionMessage.ifBlank { "Ожидание ответа VPN-сервера" }
+                                    else -> "Нажмите для подключения"
+                                },
+                                color = Muted, fontSize = 13.sp
+                            )
                         }
                     }
-                    Card(colors = CardDefaults.cardColors(containerColor = Panel.copy(alpha = .92f)), shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth().clickable { country = countries[(countries.indexOf(country) + 1) % countries.size] }) {
+                    Card(colors = CardDefaults.cardColors(containerColor = Panel.copy(alpha = .92f)), shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                         Row(Modifier.padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(flag(country), fontSize = 34.sp)
+                            Text("🌐", fontSize = 34.sp)
                             Column(Modifier.weight(1f).padding(start = 16.dp)) {
-                                Text(country, color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.Medium)
-                                Text("●  " + (if (country == "Германия") "24" else "38") + " мс", color = Purple, fontSize = 14.sp)
+                                Text(serverLabel, color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Medium)
+                                Text("Сервер указан в импортированной конфигурации", color = Muted, fontSize = 12.sp)
                             }
-                            Icon(Icons.Default.ExpandMore, null, tint = Muted)
                         }
                     }
                     Spacer(Modifier.height(14.dp))
                     Card(colors = CardDefaults.cardColors(containerColor = Panel.copy(alpha = .85f)), shape = RoundedCornerShape(22.dp), modifier = Modifier.fillMaxWidth()) {
                         Row(Modifier.padding(18.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                            Column { Text("↓  0.0 Мбит/с", color = Color.White, fontSize = 16.sp); Text("Скачать", color = Muted) }
-                            Column { Text("↑  0.0 Мбит/с", color = Color.White, fontSize = 16.sp); Text("Загрузить", color = Muted) }
+                            Column { Text("↓  ${String.format(Locale.US, "%.1f", downloadRate)} Мбит/с", color = Color.White, fontSize = 16.sp); Text("Скачать", color = Muted) }
+                            Column { Text("↑  ${String.format(Locale.US, "%.1f", uploadRate)} Мбит/с", color = Color.White, fontSize = 16.sp); Text("Загрузить", color = Muted) }
                         }
                     }
                     Spacer(Modifier.height(14.dp))
@@ -168,7 +240,7 @@ private fun SmurfikApp(
                             Icon(Icons.Default.Security, null, tint = Purple, modifier = Modifier.size(38.dp))
                             Column(Modifier.padding(start = 14.dp)) {
                                 Text("Ваш IP-адрес", color = Muted, fontSize = 14.sp)
-                                Text(if (connected) "Будет назначен сервером" else "Не подключён", color = Color.White, fontSize = 17.sp)
+                                Text(if (connected) "IP получен — проверка доступна после теста" else "Нет подтверждённого IP", color = Color.White, fontSize = 15.sp)
                             }
                         }
                     }
@@ -176,11 +248,12 @@ private fun SmurfikApp(
                     Column(Modifier.weight(1f).padding(top = 30.dp)) {
                         Text(if (tab == 1) "Серверы" else "Настройки", fontSize = 28.sp, color = Color.White, fontWeight = FontWeight.Bold)
                         Spacer(Modifier.height(20.dp))
-                        if (tab == 1) countries.forEach { name ->
-                            Card(Modifier.fillMaxWidth().padding(bottom = 10.dp).clickable { country = name; tab = 0 }, colors = CardDefaults.cardColors(containerColor = Panel)) {
-                                Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Text(flag(name), fontSize = 30.sp); Text(name, Modifier.weight(1f).padding(start = 14.dp), color = Color.White, fontSize = 18.sp)
-                                    if (name == country) Text("✓", color = Purple, fontSize = 22.sp)
+                        if (tab == 1) {
+                            Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Panel)) {
+                                Column(Modifier.padding(18.dp)) {
+                                    Text(serverLabel, color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                                    Spacer(Modifier.height(6.dp))
+                                    Text("Страна и адрес определяются импортированной WireGuard-конфигурацией. Переключение стран пока не поддерживается.", color = Muted, fontSize = 14.sp)
                                 }
                             }
                         } else {
