@@ -1,6 +1,12 @@
 package com.smurfik.vpn
 
 import android.os.Bundle
+import android.net.VpnService
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -32,9 +38,71 @@ private val Panel = Color(0xFF1A102C)
 private val Muted = Color(0xFFB8A9D0)
 
 class MainActivity : ComponentActivity() {
+    private var configText: String? = null
+    private var tunnelConnected by mutableStateOf(false)
+    private val tunnelController by lazy { WireGuardController(applicationContext) }
+
+    private val configPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                val text = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    ?: throw IllegalStateException("Не удалось прочитать файл")
+                openFileOutput("wireguard.conf", MODE_PRIVATE).use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                configText = text
+                Toast.makeText(this, "Конфигурация импортирована", Toast.LENGTH_LONG).show()
+            } catch (e: Exception) {
+                Toast.makeText(this, "Ошибка импорта: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private val vpnPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK) startTunnel()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { SmurfikApp() }
+        configText = try { openFileInput("wireguard.conf").bufferedReader().use { it.readText() } } catch (_: Exception) { null }
+        setContent {
+            SmurfikApp(
+                connected = tunnelConnected,
+                configLoaded = configText != null,
+                onToggleConnection = ::toggleConnection,
+                onImportConfig = { configPicker.launch(arrayOf("application/octet-stream", "text/plain", "application/x-wireguard")) }
+            )
+        }
+    }
+
+    private fun toggleConnection() {
+        if (tunnelConnected) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    tunnelController.disconnect()
+                    runOnUiThread { tunnelConnected = false }
+                } catch (e: Exception) {
+                    runOnUiThread { Toast.makeText(this@MainActivity, "Не удалось отключить: ${e.message}", Toast.LENGTH_LONG).show() }
+                }
+            }
+            return
+        }
+        if (configText.isNullOrBlank()) {
+            Toast.makeText(this, "Сначала импортируйте WireGuard .conf в настройках", Toast.LENGTH_LONG).show()
+            return
+        }
+        val permissionIntent = VpnService.prepare(this)
+        if (permissionIntent != null) vpnPermission.launch(permissionIntent) else startTunnel()
+    }
+
+    private fun startTunnel() {
+        val text = configText ?: return
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                tunnelController.connect(text)
+                runOnUiThread { tunnelConnected = true }
+            } catch (e: Exception) {
+                runOnUiThread { Toast.makeText(this@MainActivity, "Ошибка WireGuard: ${e.message}", Toast.LENGTH_LONG).show() }
+            }
+        }
     }
 }
 
@@ -64,7 +132,7 @@ private fun SmurfikApp() {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Box(Modifier.size(228.dp).border(2.dp, Purple.copy(alpha = .55f), CircleShape).padding(12.dp)
                                 .background(Brush.radialGradient(listOf(Color(0xFF3B1765), Color(0xFF170D2B))), CircleShape)
-                                .border(2.dp, Purple, CircleShape).clickable { connected = !connected },
+                                .border(2.dp, Purple, CircleShape).clickable { onToggleConnection() },
                                 contentAlignment = Alignment.Center) {
                                 Icon(Icons.Default.PowerSettingsNew, null, tint = Color.White, modifier = Modifier.size(76.dp))
                             }
@@ -111,7 +179,17 @@ private fun SmurfikApp() {
                                     if (name == country) Text("✓", color = Purple, fontSize = 22.sp)
                                 }
                             }
-                        } else Text("smurfik VPN  •  версия 1.0\n\nТуннель WireGuard будет подключён на следующем этапе.", color = Muted, fontSize = 16.sp)
+                        } else {
+                            Text("smurfik VPN  •  версия 1.1", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.height(12.dp))
+                            Text(if (configLoaded) "WireGuard-конфигурация загружена. Можно подключаться с главного экрана." else "Импортируйте конфигурацию WireGuard (.conf), полученную от вашего VPN-сервера.", color = Muted, fontSize = 15.sp)
+                            Spacer(Modifier.height(18.dp))
+                            Button(onClick = onImportConfig, modifier = Modifier.fillMaxWidth()) {
+                                Text(if (configLoaded) "Заменить конфигурацию .conf" else "Импортировать .conf")
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Text("Конфигурация хранится в приватной папке приложения. Не передавайте файл и приватный ключ другим людям.", color = Muted, fontSize = 12.sp)
+                        }
                     }
                 }
                 Row(Modifier.fillMaxWidth().padding(vertical = 16.dp), horizontalArrangement = Arrangement.SpaceAround) {
