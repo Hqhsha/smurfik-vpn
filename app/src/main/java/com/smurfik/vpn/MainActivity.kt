@@ -113,7 +113,6 @@ private fun SmurfikApp(
     onToggleConnection: () -> Unit,
     onImportConfig: () -> Unit
 ) {
-    var connected by remember { mutableStateOf(false) }
     var country by remember { mutableStateOf("Германия") }
     var tab by remember { mutableStateOf(0) }
     val countries = listOf("Германия", "Нидерланды", "Франция", "Польша")
