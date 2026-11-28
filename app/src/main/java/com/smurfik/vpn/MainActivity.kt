@@ -130,7 +130,7 @@ class MainActivity : ComponentActivity() {
                 var previousRx = 0L
                 var previousTx = 0L
                 var handshakeFound = false
-                repeat(30) {
+                for (attempt in 1..30) {
                     delay(1000)
                     val stats = tunnelController.getStats()
                     val now = System.currentTimeMillis()
